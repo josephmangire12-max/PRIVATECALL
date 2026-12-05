@@ -98,6 +98,21 @@ async function sticker(prompt) {
   return { mime: id.mimeType || id.mime_type || 'image/png', data: id.data };
 }
 
+const LANGN = { en: 'English', sw: 'Swahili', fr: 'French', ar: 'Arabic', hi: 'Hindi', zh: 'Chinese (Simplified)', es: 'Spanish', pt: 'Portuguese', de: 'German', ru: 'Russian', tr: 'Turkish', so: 'Somali', rw: 'Kinyarwanda', zu: 'Zulu', am: 'Amharic', yo: 'Yoruba', ha: 'Hausa', it: 'Italian', ja: 'Japanese', ko: 'Korean', id: 'Indonesian' };
+async function translate(text, to) {
+  const lang = LANGN[to];
+  if (!lang) { const e = new Error('lugha'); e.code = 'lang'; throw e; }
+  const sys = 'You are a translation engine. Translate the user message into ' + lang + '. Output ONLY the translation, with no quotes, notes or explanations. ' +
+    'Keep emoji, names, numbers, links and line breaks. If the text is already in ' + lang + ', return it unchanged.';
+  const d = await withModels(textList, model => {
+    const gc = { maxOutputTokens: 1500, temperature: 0.2 };
+    if (/2\.5/.test(model)) gc.thinkingConfig = { thinkingBudget: 0 };
+    return call(model, { systemInstruction: { parts: [{ text: sys }] }, contents: [{ role: 'user', parts: [{ text: String(text).slice(0, 2000) }] }], generationConfig: gc }, 30000);
+  });
+  const out = parts(d).map(p => p.text || '').join('').trim();
+  if (!out) { const e = new Error('blocked'); e.code = 'blocked'; throw e; }
+  return out.slice(0, 4000);
+}
 function hint(e) {
   const s = e && e.status, m = (e && e.message) || '';
   if (e && e.name === 'AbortError') return 'Gemini imechelewa kujibu, jaribu tena.';
@@ -121,4 +136,4 @@ async function diag() {
   } catch (e) { out.text = { ok: false, status: e.status || 0, detail: e.message, hint: hint(e) }; }
   return out;
 }
-module.exports = { chat, sticker, hint, diag, pickText, pickImage };
+module.exports = { chat, sticker, translate, hint, diag, pickText, pickImage };
