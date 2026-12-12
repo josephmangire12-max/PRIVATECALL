@@ -163,13 +163,13 @@ app.get('/api/ai/status', async (req, res) => {
   try {
     const uid = await authed(req, res); if (!uid) return;
     const [c, s] = await Promise.all([quota(uid, 'chat', LIM_CHAT, 0), quota(uid, 'stk', LIM_STK, 0)]);
-    res.json({ ai: !!process.env.GEMINI_API_KEY, gif: !!process.env.GIPHY_API_KEY, chatLeft: c.left, chatLimit: LIM_CHAT, stkLeft: s.left, stkLimit: LIM_STK });
+    res.json({ ai: ai.available(), gif: !!process.env.GIPHY_API_KEY, chatLeft: c.left, chatLimit: LIM_CHAT, stkLeft: s.left, stkLimit: LIM_STK });
   } catch (e) { console.error(e); res.status(500).json({ error: 'Hitilafu ya server' }); }
 });
 app.post('/api/ai/chat', async (req, res) => {
   try {
     const uid = await authed(req, res); if (!uid) return;
-    if (!process.env.GEMINI_API_KEY) return res.status(503).json({ error: 'Gemini haijawekwa kwenye server (GEMINI_API_KEY).' });
+    if (!ai.available()) return res.status(503).json({ error: 'AI haijawekwa kwenye server (GEMINI_API_KEY au HIFADHI_AI_URL).' });
     if (pushReady) {
       const ud = (await admin.firestore().collection('users').doc(uid).get()).data() || {};
       if (!(ud.me && ud.me.phone)) return res.status(403).json({ error: 'Unganisha namba yako ya simu kwanza.' });
@@ -192,7 +192,7 @@ app.post('/api/ai/chat', async (req, res) => {
 app.post('/api/ai/sticker', async (req, res) => {
   try {
     const uid = await authed(req, res); if (!uid) return;
-    if (!process.env.GEMINI_API_KEY) return res.status(503).json({ error: 'Gemini haijawekwa kwenye server (GEMINI_API_KEY).' });
+    if (!ai.available()) return res.status(503).json({ error: 'AI haijawekwa kwenye server (GEMINI_API_KEY au HIFADHI_AI_URL).' });
     const prompt = String((req.body || {}).prompt || '').trim();
     if (prompt.length < 2) return res.status(400).json({ error: 'Eleza sticker unayotaka.' });
     const q = await quota(uid, 'stk', LIM_STK, 1);
@@ -250,7 +250,7 @@ app.get('/api/turn', async (req, res) => {
 app.post('/api/ai/translate', async (req, res) => {
   try {
     const uid = await authed(req, res); if (!uid) return;
-    if (!process.env.GEMINI_API_KEY) return res.status(503).json({ error: 'Tafsiri haijawekwa kwenye server (GEMINI_API_KEY).' });
+    if (!ai.available()) return res.status(503).json({ error: 'Tafsiri haijawekwa kwenye server (GEMINI_API_KEY au HIFADHI_AI_URL).' });
     const text = String((req.body || {}).text || '').trim().slice(0, 2000), to = String((req.body || {}).to || '');
     if (!text) return res.status(400).json({ error: 'Hakuna maandishi ya kutafsiri.' });
     const q = await quota(uid, 'tr', LIM_TR, 1);
@@ -402,8 +402,26 @@ async function runScheduled() {
 }
 if (pushReady) setInterval(runScheduled, 15000);
 
+
+// Kadi ya mwaliko (preview) kwenye WhatsApp/Telegram: / inajaza og:tags, bila kubadilisha app
+const escH = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+let INDEX_HTML = null;
+app.get('/', async (req, res, next) => {
+  try {
+    if (!INDEX_HTML) INDEX_HTML = require('fs').readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8');
+    const origin = (req.headers['x-forwarded-proto'] || req.protocol) + '://' + req.get('host');
+    let title = 'SwiftChat', desc = 'Tuma. Pokea. Shirikiana.';
+    const inv = String(req.query.inv || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+    if (inv && pushReady) {
+      try { const d = await admin.firestore().collection('codes').doc(inv).get(); if (d.exists) { title = String(d.data().name || 'Rafiki').slice(0, 40) + ' amekualika kwenye SwiftChat'; desc = 'Jiunge na uanze kuchati. Code: ' + inv; } } catch (e) {}
+    }
+    const tags = '<meta property="og:type" content="website"><meta property="og:title" content="' + escH(title) + '"><meta property="og:description" content="' + escH(desc) + '"><meta property="og:image" content="' + escH(origin) + '/icon-512.png"><meta property="og:url" content="' + escH(origin + req.originalUrl) + '"><meta name="twitter:card" content="summary">';
+    res.set('Cache-Control', 'no-cache').type('html').send(INDEX_HTML.replace('</head>', tags + '</head>'));
+  } catch (e) { next(); }
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
-app.get('/health', (req, res) => res.json({ ok: true, push: pushReady, storage: !!HK, sched: pushReady, ai: !!process.env.GEMINI_API_KEY }));
+app.get('/health', (req, res) => res.json({ ok: true, push: pushReady, storage: !!HK, sched: pushReady, ai: ai.available() }));
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 const port = process.env.PORT || 3000;
 app.listen(port, '0.0.0.0', () => console.log('Unganisha inaendesha port ' + port));

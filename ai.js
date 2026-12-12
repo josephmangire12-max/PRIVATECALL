@@ -66,7 +66,7 @@ async function withModels(listFn, run) {
   }
 }
 
-async function chat(messages, lang) {
+async function geminiChat(messages, lang) {
   const sys = 'Wewe ni Gemini, msaidizi rafiki ndani ya app ya mawasiliano SwiftChat. Jibu kwa lugha ambayo mtumiaji anaitumia ' +
     '(Kiswahili au Kiingereza; lugha ya app sasa ni ' + (lang === 'en' ? 'Kiingereza' : 'Kiswahili') + '). Jibu kwa ufupi na kwa lugha rahisi, ' +
     'sentensi chache. Usitoe maelekezo ya kudhuru watu.';
@@ -84,7 +84,7 @@ async function chat(messages, lang) {
   return text.slice(0, 3000);
 }
 
-async function sticker(prompt) {
+async function geminiSticker(prompt) {
   const p = String(prompt || '').trim().slice(0, 200);
   const text = 'Create a die-cut sticker illustration: ' + p + '. Style: cute, bold clean outlines, vibrant flat colors, ' +
     'single centered subject, thick white border around it, plain solid white background, no text unless it is requested.';
@@ -99,7 +99,7 @@ async function sticker(prompt) {
 }
 
 const LANGN = { en: 'English', sw: 'Swahili', fr: 'French', ar: 'Arabic', hi: 'Hindi', zh: 'Chinese (Simplified)', es: 'Spanish', pt: 'Portuguese', de: 'German', ru: 'Russian', tr: 'Turkish', so: 'Somali', rw: 'Kinyarwanda', zu: 'Zulu', am: 'Amharic', yo: 'Yoruba', ha: 'Hausa', it: 'Italian', ja: 'Japanese', ko: 'Korean', id: 'Indonesian' };
-async function translate(text, to) {
+async function geminiTranslate(text, to) {
   const lang = LANGN[to];
   if (!lang) { const e = new Error('lugha'); e.code = 'lang'; throw e; }
   const sys = 'You are a translation engine. Translate the user message into ' + lang + '. Output ONLY the translation, with no quotes, notes or explanations. ' +
@@ -113,9 +113,80 @@ async function translate(text, to) {
   if (!out) { const e = new Error('blocked'); e.code = 'blocked'; throw e; }
   return out.slice(0, 4000);
 }
+
+// ---- AI ya Hifadhi (muundo unaolingana na OpenAI: chat/completions) ----
+// Weka kwenye Railway: HIFADHI_AI_URL (lazima), HIFADHI_AI_KEY (hiari, inatumia HIFADHI_API_KEY ikikosekana),
+// HIFADHI_AI_MODEL (hiari), HIFADHI_AI_IMAGE_URL / HIFADHI_AI_IMAGE_MODEL (hiari, kwa sticker).
+const hfOn = () => !!process.env.HIFADHI_AI_URL;
+const hfKey = () => process.env.HIFADHI_AI_KEY || process.env.HIFADHI_API_KEY || '';
+async function hfCall(url, body, ms) {
+  const ac = new AbortController(), tm = setTimeout(() => ac.abort(), ms), k = hfKey();
+  try {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + k, 'x-api-key': k }, body: JSON.stringify(body), signal: ac.signal });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const m = String((d.error && (d.error.message || d.error)) || d.message || ('Hifadhi AI ' + r.status));
+      const e = new Error((k ? m.split(k).join('***') : m).slice(0, 240)); e.status = r.status; e.provider = 'hifadhi'; throw e;
+    }
+    return d;
+  } finally { clearTimeout(tm); }
+}
+async function hfText(system, messages, max, temp) {
+  const body = { messages: [{ role: 'system', content: system }].concat(messages.map(m => ({ role: m.r === 'a' ? 'assistant' : 'user', content: m.t }))), max_tokens: max, temperature: temp };
+  if (process.env.HIFADHI_AI_MODEL) body.model = process.env.HIFADHI_AI_MODEL;
+  const d = await hfCall(process.env.HIFADHI_AI_URL, body, 40000);
+  const c = d && d.choices && d.choices[0], t = c && c.message && c.message.content;
+  const text = typeof t === 'string' ? t.trim() : (Array.isArray(t) ? t.map(x => x.text || '').join('').trim() : '');
+  if (!text) { const e = new Error('blocked'); e.code = 'blocked'; throw e; }
+  return text;
+}
+async function hfImage(prompt) {
+  const url = process.env.HIFADHI_AI_IMAGE_URL;
+  if (!url) { const e = new Error('noimg'); e.code = 'noimg'; throw e; }
+  const body = { prompt, n: 1, size: '1024x1024', response_format: 'b64_json' };
+  if (process.env.HIFADHI_AI_IMAGE_MODEL) body.model = process.env.HIFADHI_AI_IMAGE_MODEL;
+  const d = await hfCall(url, body, 70000), b = d && d.data && d.data[0];
+  if (b && b.b64_json) return { mime: 'image/png', data: b.b64_json };
+  if (b && b.url) {
+    const r = await fetch(b.url); if (!r.ok) throw new Error('picha');
+    const buf = Buffer.from(await r.arrayBuffer()); if (buf.length > 8 * 1024 * 1024) throw new Error('picha kubwa');
+    return { mime: r.headers.get('content-type') || 'image/png', data: buf.toString('base64') };
+  }
+  const e = new Error('blocked'); e.code = 'blocked'; throw e;
+}
+
+// ---- kuchagua mtoa AI: AI_PROVIDER = auto (default) | gemini | hifadhi ----
+const gOn = () => !!key();
+function order() {
+  const p = (process.env.AI_PROVIDER || 'auto').toLowerCase();
+  if (p === 'gemini') return gOn() ? ['gemini'] : [];
+  if (p === 'hifadhi') return hfOn() ? ['hifadhi'] : [];
+  return [gOn() && 'gemini', hfOn() && 'hifadhi'].filter(Boolean);
+}
+const available = () => order().length > 0;
+async function viaProviders(fns) {
+  let first = null;
+  for (const p of order()) {
+    try { return await fns[p](); }
+    catch (e) { if (e.code === 'blocked' || e.code === 'lang') throw e; first = first || e; }
+  }
+  throw first || new Error('AI haijawekwa');
+}
+const chatSys = lang => 'Wewe ni msaidizi rafiki ndani ya app ya mawasiliano SwiftChat. Jibu kwa lugha ambayo mtumiaji anaitumia (Kiswahili au Kiingereza; lugha ya app sasa ni ' + (lang === 'en' ? 'Kiingereza' : 'Kiswahili') + '). Jibu kwa ufupi na kwa lugha rahisi, sentensi chache. Usitoe maelekezo ya kudhuru watu.';
+const trSys = lang => 'You are a translation engine. Translate the user message into ' + lang + '. Output ONLY the translation, with no quotes, notes or explanations. Keep emoji, names, numbers, links and line breaks. If the text is already in ' + lang + ', return it unchanged.';
+const stickerText = p => 'Create a die-cut sticker illustration: ' + p + '. Style: cute, bold clean outlines, vibrant flat colors, single centered subject, thick white border around it, plain solid white background, no text unless it is requested.';
+const chat = (messages, lang) => viaProviders({ gemini: () => geminiChat(messages, lang), hifadhi: async () => (await hfText(chatSys(lang), messages, 1024, 0.7)).slice(0, 3000) });
+const translate = (text, to) => {
+  if (!LANGN[to]) { const e = new Error('lugha'); e.code = 'lang'; return Promise.reject(e); }
+  return viaProviders({ gemini: () => geminiTranslate(text, to), hifadhi: async () => (await hfText(trSys(LANGN[to]), [{ r: 'u', t: String(text).slice(0, 2000) }], 1500, 0.2)).slice(0, 4000) });
+};
+const sticker = prompt => viaProviders({ gemini: () => geminiSticker(prompt), hifadhi: () => hfImage(stickerText(String(prompt || '').trim().slice(0, 200))) });
+
 function hint(e) {
   const s = e && e.status, m = (e && e.message) || '';
-  if (e && e.name === 'AbortError') return 'Gemini imechelewa kujibu, jaribu tena.';
+  if (e && e.code === 'noimg') return 'AI ya Hifadhi haijawekwa kutengeneza picha (weka HIFADHI_AI_IMAGE_URL).';
+  if (e && e.provider === 'hifadhi') return s === 401 || s === 403 ? 'Funguo ya AI ya Hifadhi haina ruhusa.' : s === 404 ? 'Anwani ya AI ya Hifadhi (HIFADHI_AI_URL) si sahihi.' : s === 429 ? 'Kikomo cha AI ya Hifadhi kimefikiwa. Jaribu tena baadaye.' : 'AI ya Hifadhi haipatikani kwa sasa, jaribu tena.';
+  if (e && e.name === 'AbortError') return 'AI imechelewa kujibu, jaribu tena.';
   if (s === 400 && /api key/i.test(m)) return 'API key si sahihi. Angalia GEMINI_API_KEY kwenye Railway.';
   if (s === 400 && /location|region/i.test(m)) return 'Gemini haipatikani kwenye eneo la server hii.';
   if (s === 400) return 'Gemini imekataa ombi.';
@@ -125,15 +196,20 @@ function hint(e) {
   return 'Gemini haipatikani kwa sasa, jaribu tena.';
 }
 async function diag() {
-  const out = { key: !!key() };
-  if (!out.key) return out;
-  try {
-    const d = await discover(true);
-    out.textModels = textList(d).slice(0, 3); out.imageModels = imageList(d).slice(0, 2);
-    let used = '';
-    await withModels(textList, async model => { const r = await call(model, { contents: [{ role: 'user', parts: [{ text: 'Reply with the single word OK' }] }], generationConfig: { maxOutputTokens: 16 } }, 15000); used = model; return r; });
-    out.textModel = used; out.text = { ok: true };
-  } catch (e) { out.text = { ok: false, status: e.status || 0, detail: e.message, hint: hint(e) }; }
+  const out = { key: gOn(), providers: order(), hf: { url: hfOn(), image: !!process.env.HIFADHI_AI_IMAGE_URL, model: process.env.HIFADHI_AI_MODEL || '' } };
+  if (gOn()) {
+    try {
+      const d = await discover(true);
+      out.textModels = textList(d).slice(0, 3); out.imageModels = imageList(d).slice(0, 2);
+      let used = '';
+      await withModels(textList, async model => { const r = await call(model, { contents: [{ role: 'user', parts: [{ text: 'Reply with the single word OK' }] }], generationConfig: { maxOutputTokens: 16 } }, 15000); used = model; return r; });
+      out.textModel = used; out.text = { ok: true };
+    } catch (e) { out.text = { ok: false, status: e.status || 0, detail: e.message, hint: hint(e) }; }
+  }
+  if (hfOn()) {
+    try { await hfText('Reply with the single word OK', [{ r: 'u', t: 'Reply with the single word OK' }], 16, 0); out.hf.ok = true; }
+    catch (e) { out.hf.ok = false; out.hf.status = e.status || 0; out.hf.detail = e.message; out.hf.hint = hint(e); }
+  }
   return out;
 }
-module.exports = { chat, sticker, translate, hint, diag, pickText, pickImage };
+module.exports = { chat, sticker, translate, hint, diag, available, pickText, pickImage };
