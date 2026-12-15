@@ -114,15 +114,24 @@ async function geminiTranslate(text, to) {
   return out.slice(0, 4000);
 }
 
-// ---- AI ya Hifadhi (muundo unaolingana na OpenAI: chat/completions) ----
-// Weka kwenye Railway: HIFADHI_AI_URL (lazima), HIFADHI_AI_KEY (hiari, inatumia HIFADHI_API_KEY ikikosekana),
-// HIFADHI_AI_MODEL (hiari), HIFADHI_AI_IMAGE_URL / HIFADHI_AI_IMAGE_MODEL (hiari, kwa sticker).
-const hfOn = () => !!process.env.HIFADHI_AI_URL;
-const hfKey = () => process.env.HIFADHI_AI_KEY || process.env.HIFADHI_API_KEY || '';
+// ---- AI ya Hifadhi (Lovable AI Gateway au endpoint yoyote inayolingana na OpenAI) ----
+// Njia rahisi: weka LOVABLE_API_KEY (funguo ya mradi wa Hifadhi kwenye Lovable) kwenye Railway. Inatosha kwa gumzo, tafsiri na sticker.
+// Njia nyingine: HIFADHI_AI_URL (mf. https://.../v1/chat/completions) + HIFADHI_AI_KEY (au HIFADHI_API_KEY), na hiari
+// HIFADHI_AI_MODEL, HIFADHI_AI_IMAGE_URL, HIFADHI_AI_IMAGE_MODEL.
+const LOV = 'https://ai.gateway.lovable.dev/v1';
+const hfKey = () => process.env.HIFADHI_AI_KEY || process.env.LOVABLE_API_KEY || (process.env.HIFADHI_AI_URL ? (process.env.HIFADHI_API_KEY || '') : '');
+const hfUrl = () => process.env.HIFADHI_AI_URL || (hfKey() ? LOV + '/chat/completions' : '');
+const hfOn = () => !!hfUrl();
+const isLov = () => /lovable\.dev/i.test(hfUrl());
+const hfModel = () => process.env.HIFADHI_AI_MODEL || (isLov() ? 'google/gemini-3.7-flash' : '');
+const hfImgUrl = () => process.env.HIFADHI_AI_IMAGE_URL || (isLov() ? LOV + '/images/generations' : '');
+const hfImgModel = () => process.env.HIFADHI_AI_IMAGE_MODEL || (isLov() ? 'openai/gpt-image-2' : '');
 async function hfCall(url, body, ms) {
   const ac = new AbortController(), tm = setTimeout(() => ac.abort(), ms), k = hfKey();
   try {
-    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + k, 'x-api-key': k }, body: JSON.stringify(body), signal: ac.signal });
+    const h = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + k, 'x-api-key': k };
+    if (isLov()) h['Lovable-API-Key'] = k;
+    const r = await fetch(url, { method: 'POST', headers: h, body: JSON.stringify(body), signal: ac.signal });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) {
       const m = String((d.error && (d.error.message || d.error)) || d.message || ('Hifadhi AI ' + r.status));
@@ -132,36 +141,43 @@ async function hfCall(url, body, ms) {
   } finally { clearTimeout(tm); }
 }
 async function hfText(system, messages, max, temp) {
-  const body = { messages: [{ role: 'system', content: system }].concat(messages.map(m => ({ role: m.r === 'a' ? 'assistant' : 'user', content: m.t }))), max_tokens: max, temperature: temp };
-  if (process.env.HIFADHI_AI_MODEL) body.model = process.env.HIFADHI_AI_MODEL;
-  const d = await hfCall(process.env.HIFADHI_AI_URL, body, 40000);
+  const model = hfModel(), body = { messages: [{ role: 'system', content: system }].concat(messages.map(m => ({ role: m.r === 'a' ? 'assistant' : 'user', content: m.t }))) };
+  if (model) body.model = model;
+  if (/^openai\/(gpt-5|o\d)/i.test(model)) body.max_completion_tokens = max; else { body.max_tokens = max; body.temperature = temp; }
+  const d = await hfCall(hfUrl(), body, 40000);
   const c = d && d.choices && d.choices[0], t = c && c.message && c.message.content;
   const text = typeof t === 'string' ? t.trim() : (Array.isArray(t) ? t.map(x => x.text || '').join('').trim() : '');
   if (!text) { const e = new Error('blocked'); e.code = 'blocked'; throw e; }
   return text;
 }
 async function hfImage(prompt) {
-  const url = process.env.HIFADHI_AI_IMAGE_URL;
+  const url = hfImgUrl(), model = hfImgModel();
   if (!url) { const e = new Error('noimg'); e.code = 'noimg'; throw e; }
-  const body = { prompt, n: 1, size: '1024x1024', response_format: 'b64_json' };
-  if (process.env.HIFADHI_AI_IMAGE_MODEL) body.model = process.env.HIFADHI_AI_IMAGE_MODEL;
-  const d = await hfCall(url, body, 70000), b = d && d.data && d.data[0];
-  if (b && b.b64_json) return { mime: 'image/png', data: b.b64_json };
-  if (b && b.url) {
-    const r = await fetch(b.url); if (!r.ok) throw new Error('picha');
+  const chatStyle = /chat\/completions\/?$/.test(url);
+  let body;
+  if (chatStyle) body = { messages: [{ role: 'user', content: prompt }], modalities: ['image', 'text'] };
+  else { body = { prompt, n: 1, size: '1024x1024' }; if (!/gpt-image/i.test(model)) body.response_format = 'b64_json'; }
+  if (model) body.model = model;
+  const d = await hfCall(url, body, 90000);
+  let b64 = '', link = '';
+  if (chatStyle) { const im = d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.images; const u = im && im[0] && im[0].image_url && im[0].image_url.url; if (u && /^data:image\//.test(u)) b64 = u.split(',')[1] || ''; else if (u) link = u; }
+  else { const b = d && d.data && d.data[0]; if (b && b.b64_json) b64 = b.b64_json; else if (b && b.url) link = b.url; }
+  if (b64) return { mime: 'image/png', data: b64 };
+  if (link) {
+    const r = await fetch(link); if (!r.ok) throw new Error('picha');
     const buf = Buffer.from(await r.arrayBuffer()); if (buf.length > 8 * 1024 * 1024) throw new Error('picha kubwa');
     return { mime: r.headers.get('content-type') || 'image/png', data: buf.toString('base64') };
   }
   const e = new Error('blocked'); e.code = 'blocked'; throw e;
 }
 
-// ---- kuchagua mtoa AI: AI_PROVIDER = auto (default) | gemini | hifadhi ----
+// ---- kuchagua mtoa AI: AI_PROVIDER = auto (default: Hifadhi kwanza, kisha Gemini) | hifadhi | gemini ----
 const gOn = () => !!key();
 function order() {
   const p = (process.env.AI_PROVIDER || 'auto').toLowerCase();
   if (p === 'gemini') return gOn() ? ['gemini'] : [];
   if (p === 'hifadhi') return hfOn() ? ['hifadhi'] : [];
-  return [gOn() && 'gemini', hfOn() && 'hifadhi'].filter(Boolean);
+  return [hfOn() && 'hifadhi', gOn() && 'gemini'].filter(Boolean);
 }
 const available = () => order().length > 0;
 async function viaProviders(fns) {
@@ -172,6 +188,7 @@ async function viaProviders(fns) {
   }
   throw first || new Error('AI haijawekwa');
 }
+
 const chatSys = lang => 'Wewe ni msaidizi rafiki ndani ya app ya mawasiliano SwiftChat. Jibu kwa lugha ambayo mtumiaji anaitumia (Kiswahili au Kiingereza; lugha ya app sasa ni ' + (lang === 'en' ? 'Kiingereza' : 'Kiswahili') + '). Jibu kwa ufupi na kwa lugha rahisi, sentensi chache. Usitoe maelekezo ya kudhuru watu.';
 const trSys = lang => 'You are a translation engine. Translate the user message into ' + lang + '. Output ONLY the translation, with no quotes, notes or explanations. Keep emoji, names, numbers, links and line breaks. If the text is already in ' + lang + ', return it unchanged.';
 const stickerText = p => 'Create a die-cut sticker illustration: ' + p + '. Style: cute, bold clean outlines, vibrant flat colors, single centered subject, thick white border around it, plain solid white background, no text unless it is requested.';
@@ -185,7 +202,7 @@ const sticker = prompt => viaProviders({ gemini: () => geminiSticker(prompt), hi
 function hint(e) {
   const s = e && e.status, m = (e && e.message) || '';
   if (e && e.code === 'noimg') return 'AI ya Hifadhi haijawekwa kutengeneza picha (weka HIFADHI_AI_IMAGE_URL).';
-  if (e && e.provider === 'hifadhi') return s === 401 || s === 403 ? 'Funguo ya AI ya Hifadhi haina ruhusa.' : s === 404 ? 'Anwani ya AI ya Hifadhi (HIFADHI_AI_URL) si sahihi.' : s === 429 ? 'Kikomo cha AI ya Hifadhi kimefikiwa. Jaribu tena baadaye.' : 'AI ya Hifadhi haipatikani kwa sasa, jaribu tena.';
+  if (e && e.provider === 'hifadhi') return s === 402 ? 'Credits za AI ya Hifadhi zimeisha.' : s === 401 || s === 403 ? 'Funguo ya AI ya Hifadhi haina ruhusa.' : s === 404 ? 'Anwani ya AI ya Hifadhi (HIFADHI_AI_URL) si sahihi.' : s === 429 ? 'Kikomo cha AI ya Hifadhi kimefikiwa. Jaribu tena baadaye.' : 'AI ya Hifadhi haipatikani kwa sasa, jaribu tena.';
   if (e && e.name === 'AbortError') return 'AI imechelewa kujibu, jaribu tena.';
   if (s === 400 && /api key/i.test(m)) return 'API key si sahihi. Angalia GEMINI_API_KEY kwenye Railway.';
   if (s === 400 && /location|region/i.test(m)) return 'Gemini haipatikani kwenye eneo la server hii.';
@@ -196,7 +213,7 @@ function hint(e) {
   return 'Gemini haipatikani kwa sasa, jaribu tena.';
 }
 async function diag() {
-  const out = { key: gOn(), providers: order(), hf: { url: hfOn(), image: !!process.env.HIFADHI_AI_IMAGE_URL, model: process.env.HIFADHI_AI_MODEL || '' } };
+  const out = { key: gOn(), providers: order(), hf: { url: hfOn(), image: !!hfImgUrl(), model: hfModel(), lovable: isLov() } };
   if (gOn()) {
     try {
       const d = await discover(true);
