@@ -4,7 +4,86 @@ const admin = require('firebase-admin');
 const { Readable } = require('stream');
 const linkcheck = require('./linkcheck');
 const ai = require('./ai');
-const { makePush, kindText } = require('./push');
+// ---- Push (kivinjari + APK): imewekwa humu ndani ili server.js iwe faili moja, bila push.js ----
+const { makePush, kindText } = (() => {
+  const module = { exports: {} };
+  // ---- Push notifications: kivinjari (FCM web) + APK (FCM ya Android) ----
+  // Tokens zinahifadhiwa kwenye users/{uid}/tokens/{token} na uwanja p = 'web' | 'android'.
+  const KIND = { Picha: '\u{1F4F7} Picha', Video: '\u{1F3A5} Video', Sauti: '\u{1F3A4} Ujumbe wa sauti', Sticker: 'Sticker', Gif: 'GIF', Hati: '\u{1F4C4} Hati', Faili: '\u{1F4C4} Faili' };
+  const CHANNEL = { message: 'messages', group: 'groups', call: 'calls', test: 'messages' };
+  const DEAD = /not-registered|invalid-argument|invalid-registration|unregistered/i;
+
+  function kindText(t) {
+    const m = /^\[(.+)\]$/.exec(String(t || '').trim());
+    return m ? (KIND[m[1]] || m[1]) : String(t || '').slice(0, 120);
+  }
+  const str = o => { const r = {}; Object.keys(o).forEach(k => { if (o[k] != null && o[k] !== '') r[k] = String(o[k]).slice(0, 800); }); return r; };
+
+  // msg: { type, title, body, open, tag, ttl (sekunde) }
+  function build(msg, tokens) {
+    const ttl = Math.max(10, msg.ttl || 3600), tag = msg.tag || '';
+    const data = str({ type: msg.type, title: msg.title, body: msg.body, open: msg.open, tag, ts: Date.now() });
+    const common = { data, notification: { title: msg.title, body: msg.body } };
+    const web = Object.assign({ tokens: tokens.web }, common, {
+      webpush: {
+        headers: { Urgency: 'high', TTL: String(ttl) },
+        notification: { icon: '/icon-192.png', badge: '/icon-192.png', tag: tag || undefined, renotify: !!tag },
+        fcmOptions: { link: '/' + (msg.open ? '?open=' + encodeURIComponent(msg.open) : '') }
+      }
+    });
+    const android = Object.assign({ tokens: tokens.android }, common, {
+      android: {
+        priority: 'high', ttl: ttl * 1000,
+        collapseKey: msg.type === 'call' ? undefined : (tag || undefined),
+        notification: { channelId: CHANNEL[msg.type] || 'messages', tag: tag || undefined, sound: 'default', defaultVibrateTimings: true, priority: 'high', visibility: 'private' }
+      }
+    });
+    return { web, android };
+  }
+
+  function makePush(admin, log) {
+    log = log || console;
+    async function sendPush(db, uid, msg) {
+      const out = { web: 0, android: 0, sent: 0, failed: 0, errors: [] };
+      const snap = await db.collection('users').doc(uid).collection('tokens').get();
+      if (snap.empty) return out;
+      const docs = { web: [], android: [] };
+      snap.docs.forEach(d => ((d.data() || {}).p === 'android' ? docs.android : docs.web).push(d));
+      out.web = docs.web.length; out.android = docs.android.length;
+      const payload = build(msg, { web: docs.web.map(d => d.id), android: docs.android.map(d => d.id) });
+      for (const k of ['web', 'android']) {
+        if (!docs[k].length) continue;
+        try {
+          const r = await admin.messaging().sendEachForMulticast(payload[k]);
+          r.responses.forEach((x, i) => {
+            if (x.success) { out.sent++; return; }
+            out.failed++;
+            const code = (x.error && x.error.code) || '';
+            if (out.errors.length < 4) out.errors.push(k + ':' + code);
+            if (DEAD.test(code)) docs[k][i].ref.delete().catch(() => {});
+          });
+        } catch (e) { out.failed += docs[k].length; out.errors.push(k + ':' + (e.code || e.message)); log.error('push', k, e.message); }
+      }
+      return out;
+    }
+    async function eachLimit(arr, n, fn) {
+      let i = 0; const run = async () => { while (i < arr.length) { const x = arr[i++]; try { await fn(x); } catch (e) { log.error('push item', e.message); } } };
+      await Promise.all(Array.from({ length: Math.min(n, arr.length) }, run));
+    }
+    // Inatuma kwa watu wengi kwa wakati mmoja (hadi 15), ikiheshimu muted/blocked
+    async function pushMany(db, uids, msg, meta) {
+      meta = meta || {};
+      await eachLimit(uids, 15, async u => {
+        const ud = (await db.collection('users').doc(u).get()).data() || {};
+        if ((ud.muted || []).includes(meta.from) || (ud.blocked || []).includes(meta.from) || (meta.gid && (ud.muted || []).includes('g:' + meta.gid))) return;
+        await sendPush(db, u, msg);
+      });
+    }
+    return { sendPush, pushMany, eachLimit };
+  }
+  module.exports = { makePush, build, kindText, CHANNEL };
+  return module.exports;
+})();
 
 // Usiache server ianguke kwa hitilafu zisizotarajiwa (mfano mteja kukata muunganisho)
 process.on('unhandledRejection', e => console.error('unhandledRejection:', e && e.message));
