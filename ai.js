@@ -126,39 +126,56 @@ const isLov = () => /lovable\.dev/i.test(hfUrl());
 const hfModel = () => process.env.HIFADHI_AI_MODEL || (isLov() ? 'google/gemini-3.7-flash' : '');
 const hfImgUrl = () => process.env.HIFADHI_AI_IMAGE_URL || (isLov() ? LOV + '/images/generations' : '');
 const hfImgModel = () => process.env.HIFADHI_AI_IMAGE_MODEL || (isLov() ? 'openai/gpt-image-2' : '');
-async function hfCall(url, body, ms) {
-  const ac = new AbortController(), tm = setTimeout(() => ac.abort(), ms), k = hfKey();
+// ---- Kiini cha pamoja: OpenAI, Hifadhi/Lovable na endpoint yoyote inayolingana na OpenAI ----
+const reasoning = m => /^(openai\/)?(gpt-[5-9]|o\d|chat-latest)/i.test(m || '');
+async function oaiCall(cfg, url, body, ms) {
+  const ac = new AbortController(), tm = setTimeout(() => ac.abort(), ms), k = cfg.key;
   try {
-    const h = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + k, 'x-api-key': k };
-    if (isLov()) h['Lovable-API-Key'] = k;
+    const h = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + k };
+    if (cfg.provider === 'hifadhi') { h['x-api-key'] = k; if (cfg.lov) h['Lovable-API-Key'] = k; }
+    if (cfg.org) h['OpenAI-Organization'] = cfg.org;
     const r = await fetch(url, { method: 'POST', headers: h, body: JSON.stringify(body), signal: ac.signal });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) {
-      const m = String((d.error && (d.error.message || d.error)) || d.message || ('Hifadhi AI ' + r.status));
-      const e = new Error((k ? m.split(k).join('***') : m).slice(0, 240)); e.status = r.status; e.provider = 'hifadhi'; throw e;
+      const m = String((d.error && (d.error.message || d.error)) || d.message || (cfg.provider + ' ' + r.status));
+      const e = new Error((k ? m.split(k).join('***') : m).slice(0, 240)); e.status = r.status; e.provider = cfg.provider; throw e;
     }
     return d;
   } finally { clearTimeout(tm); }
 }
-async function hfText(system, messages, max, temp) {
-  const model = hfModel(), body = { messages: [{ role: 'system', content: system }].concat(messages.map(m => ({ role: m.r === 'a' ? 'assistant' : 'user', content: m.t }))) };
-  if (model) body.model = model;
-  if (/^openai\/(gpt-5|o\d)/i.test(model)) body.max_completion_tokens = max; else { body.max_tokens = max; body.temperature = temp; }
-  const d = await hfCall(hfUrl(), body, 40000);
+async function oaiText(cfg, system, messages, max, temp) {
+  const body = { messages: [{ role: 'system', content: system }].concat(messages.map(m => ({ role: m.r === 'a' ? 'assistant' : 'user', content: m.t }))) };
+  if (cfg.model) body.model = cfg.model;
+  // modeli za reasoning (gpt-5/6, o-series) hazikubali temperature na zinatumia max_completion_tokens (inajumuisha "kufikiri")
+  if (reasoning(cfg.model)) body.max_completion_tokens = Math.max(max * 3, 2048); else { body.max_tokens = max; body.temperature = temp; }
+  const d = await oaiCall(cfg, cfg.url, body, 60000);
   const c = d && d.choices && d.choices[0], t = c && c.message && c.message.content;
   const text = typeof t === 'string' ? t.trim() : (Array.isArray(t) ? t.map(x => x.text || '').join('').trim() : '');
-  if (!text) { const e = new Error('blocked'); e.code = 'blocked'; throw e; }
+  if (!text) {
+    const e = new Error(c && c.finish_reason === 'length' ? 'jibu limekatwa (tokens zimeisha)' : 'blocked');
+    if (!(c && c.finish_reason === 'length')) e.code = 'blocked';
+    e.provider = cfg.provider; throw e;
+  }
   return text;
 }
-async function hfImage(prompt) {
-  const url = hfImgUrl(), model = hfImgModel();
+// promptW = maelezo yenye mandharinyuma nyeupe; promptT = yenye mandharinyuma wazi (inajaribiwa kwanza ikiwa cfg.transparent)
+async function oaiImage(cfg, promptW, promptT) {
+  const url = cfg.imgUrl, model = cfg.imgModel;
   if (!url) { const e = new Error('noimg'); e.code = 'noimg'; throw e; }
-  const chatStyle = /chat\/completions\/?$/.test(url);
-  let body;
-  if (chatStyle) body = { messages: [{ role: 'user', content: prompt }], modalities: ['image', 'text'] };
-  else { body = { prompt, n: 1, size: '1024x1024' }; if (!/gpt-image/i.test(model)) body.response_format = 'b64_json'; }
-  if (model) body.model = model;
-  const d = await hfCall(url, body, 90000);
+  const chatStyle = /chat\/completions\/?$/.test(url), gimg = /gpt-image/i.test(model || '');
+  const mkBody = prompt => {
+    if (chatStyle) return { messages: [{ role: 'user', content: prompt }], modalities: ['image', 'text'], model };
+    const b = { prompt, n: 1, size: '1024x1024' };
+    if (model) b.model = model;
+    if (!gimg) b.response_format = 'b64_json'; else if (cfg.quality) b.quality = cfg.quality;
+    return b;
+  };
+  let d = null;
+  if (cfg.transparent && gimg && !chatStyle) {
+    try { d = await oaiCall(cfg, url, Object.assign(mkBody(promptT || promptW), { background: 'transparent', output_format: 'png' }), 120000); }
+    catch (e) { if (e.status !== 400 && e.status !== 422) throw e; d = null; }   // mandharinyuma wazi haikubaliki: jaribu kawaida
+  }
+  if (!d) d = await oaiCall(cfg, url, mkBody(promptW), 120000);
   let b64 = '', link = '';
   if (chatStyle) { const im = d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.images; const u = im && im[0] && im[0].image_url && im[0].image_url.url; if (u && /^data:image\//.test(u)) b64 = u.split(',')[1] || ''; else if (u) link = u; }
   else { const b = d && d.data && d.data[0]; if (b && b.b64_json) b64 = b.b64_json; else if (b && b.url) link = b.url; }
@@ -170,14 +187,27 @@ async function hfImage(prompt) {
   }
   const e = new Error('blocked'); e.code = 'blocked'; throw e;
 }
+// Hifadhi / Lovable
+const cfgHf = () => ({ provider: 'hifadhi', key: hfKey(), url: hfUrl(), model: hfModel(), imgUrl: hfImgUrl(), imgModel: hfImgModel(), lov: isLov(), transparent: false });
+const hfText = (s, m, x, t) => oaiText(cfgHf(), s, m, x, t);
+const hfImage = p => oaiImage(cfgHf(), p, p);
+// OpenAI (api.openai.com). Weka OPENAI_API_KEY kwenye Railway. Hiari: OPENAI_MODEL, OPENAI_IMAGE_MODEL, OPENAI_IMAGE_QUALITY,
+// OPENAI_TRANSPARENT=0 (zima mandharinyuma wazi ya sticker), OPENAI_BASE_URL, OPENAI_ORG.
+const OAI = 'https://api.openai.com/v1';
+const oaKey = () => process.env.OPENAI_API_KEY || '';
+const oaOn = () => !!oaKey();
+const oaBase = () => (process.env.OPENAI_BASE_URL || OAI).replace(/\/+$/, '');
+const oaModel = () => process.env.OPENAI_MODEL || 'gpt-6.1-terra';
+const oaImgModel = () => process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2';
+const cfgOa = () => ({ provider: 'openai', key: oaKey(), url: oaBase() + '/chat/completions', model: oaModel(), imgUrl: oaBase() + '/images/generations', imgModel: oaImgModel(), transparent: process.env.OPENAI_TRANSPARENT !== '0', quality: process.env.OPENAI_IMAGE_QUALITY || 'medium', org: process.env.OPENAI_ORG || '' });
 
-// ---- kuchagua mtoa AI: AI_PROVIDER = auto (default: Hifadhi kwanza, kisha Gemini) | hifadhi | gemini ----
+// ---- kuchagua mtoa AI: AI_PROVIDER = auto (default: OpenAI, Hifadhi, Gemini) au orodha mf. "openai,gemini" ----
 const gOn = () => !!key();
 function order() {
-  const p = (process.env.AI_PROVIDER || 'auto').toLowerCase();
-  if (p === 'gemini') return gOn() ? ['gemini'] : [];
-  if (p === 'hifadhi') return hfOn() ? ['hifadhi'] : [];
-  return [hfOn() && 'hifadhi', gOn() && 'gemini'].filter(Boolean);
+  const p = (process.env.AI_PROVIDER || 'auto').toLowerCase().split(/[\s,>]+/).filter(Boolean);
+  const on = { openai: oaOn(), hifadhi: hfOn(), gemini: gOn() };
+  const list = (!p.length || (p.length === 1 && p[0] === 'auto')) ? ['openai', 'hifadhi', 'gemini'] : p.filter(x => x in on);
+  return list.filter(x => on[x]);
 }
 const available = () => order().length > 0;
 async function viaProviders(fns) {
@@ -191,17 +221,26 @@ async function viaProviders(fns) {
 
 const chatSys = lang => 'Wewe ni msaidizi rafiki ndani ya app ya mawasiliano SwiftChat. Jibu kwa lugha ambayo mtumiaji anaitumia (Kiswahili au Kiingereza; lugha ya app sasa ni ' + (lang === 'en' ? 'Kiingereza' : 'Kiswahili') + '). Jibu kwa ufupi na kwa lugha rahisi, sentensi chache. Usitoe maelekezo ya kudhuru watu.';
 const trSys = lang => 'You are a translation engine. Translate the user message into ' + lang + '. Output ONLY the translation, with no quotes, notes or explanations. Keep emoji, names, numbers, links and line breaks. If the text is already in ' + lang + ', return it unchanged.';
-const stickerText = p => 'Create a die-cut sticker illustration: ' + p + '. Style: cute, bold clean outlines, vibrant flat colors, single centered subject, thick white border around it, plain solid white background, no text unless it is requested.';
-const chat = (messages, lang) => viaProviders({ gemini: () => geminiChat(messages, lang), hifadhi: async () => (await hfText(chatSys(lang), messages, 1024, 0.7)).slice(0, 3000) });
+const stickerText = (p, tr) => 'Create a die-cut sticker illustration: ' + p + '. Style: cute, bold clean outlines, vibrant flat colors, single centered subject, thick white border around it, ' + (tr ? 'fully transparent background' : 'plain solid white background') + ', no text unless it is requested.';
+const chat = (messages, lang) => viaProviders({
+  openai: async () => (await oaiText(cfgOa(), chatSys(lang), messages, 1024, 0.7)).slice(0, 3000),
+  hifadhi: async () => (await hfText(chatSys(lang), messages, 1024, 0.7)).slice(0, 3000),
+  gemini: () => geminiChat(messages, lang)
+});
 const translate = (text, to) => {
   if (!LANGN[to]) { const e = new Error('lugha'); e.code = 'lang'; return Promise.reject(e); }
-  return viaProviders({ gemini: () => geminiTranslate(text, to), hifadhi: async () => (await hfText(trSys(LANGN[to]), [{ r: 'u', t: String(text).slice(0, 2000) }], 1500, 0.2)).slice(0, 4000) });
+  const run = cfgFn => async () => (await oaiText(cfgFn(), trSys(LANGN[to]), [{ r: 'u', t: String(text).slice(0, 2000) }], 1500, 0.2)).slice(0, 4000);
+  return viaProviders({ openai: run(cfgOa), hifadhi: run(cfgHf), gemini: () => geminiTranslate(text, to) });
 };
-const sticker = prompt => viaProviders({ gemini: () => geminiSticker(prompt), hifadhi: () => hfImage(stickerText(String(prompt || '').trim().slice(0, 200))) });
+const sticker = prompt => {
+  const p = String(prompt || '').trim().slice(0, 200);
+  return viaProviders({ openai: () => oaiImage(cfgOa(), stickerText(p, false), stickerText(p, true)), hifadhi: () => hfImage(stickerText(p, false)), gemini: () => geminiSticker(prompt) });
+};
 
 function hint(e) {
   const s = e && e.status, m = (e && e.message) || '';
   if (e && e.code === 'noimg') return 'AI ya Hifadhi haijawekwa kutengeneza picha (weka HIFADHI_AI_IMAGE_URL).';
+  if (e && e.provider === 'openai') return s === 401 ? 'Funguo ya OpenAI si sahihi (angalia OPENAI_API_KEY).' : s === 403 ? 'Akaunti ya OpenAI haina ruhusa ya modeli hii (picha mara nyingi zinahitaji uthibitisho wa organization kwenye OpenAI).' : s === 404 ? 'Modeli ya OpenAI haipatikani (angalia OPENAI_MODEL / OPENAI_IMAGE_MODEL).' : s === 429 ? 'Kikomo au credits za OpenAI zimeisha. Angalia billing.' : s === 400 ? 'OpenAI imekataa ombi (angalia jina la modeli).' : 'OpenAI haipatikani kwa sasa, jaribu tena.';
   if (e && e.provider === 'hifadhi') return s === 402 ? 'Credits za AI ya Hifadhi zimeisha.' : s === 401 || s === 403 ? 'Funguo ya AI ya Hifadhi haina ruhusa.' : s === 404 ? 'Anwani ya AI ya Hifadhi (HIFADHI_AI_URL) si sahihi.' : s === 429 ? 'Kikomo cha AI ya Hifadhi kimefikiwa. Jaribu tena baadaye.' : 'AI ya Hifadhi haipatikani kwa sasa, jaribu tena.';
   if (e && e.name === 'AbortError') return 'AI imechelewa kujibu, jaribu tena.';
   if (s === 400 && /api key/i.test(m)) return 'API key si sahihi. Angalia GEMINI_API_KEY kwenye Railway.';
@@ -213,7 +252,7 @@ function hint(e) {
   return 'Gemini haipatikani kwa sasa, jaribu tena.';
 }
 async function diag() {
-  const out = { key: gOn(), providers: order(), hf: { url: hfOn(), image: !!hfImgUrl(), model: hfModel(), lovable: isLov() } };
+  const out = { key: gOn(), providers: order(), oa: { key: oaOn(), model: oaModel(), imgModel: oaImgModel() }, hf: { url: hfOn(), image: !!hfImgUrl(), model: hfModel(), lovable: isLov() } };
   if (gOn()) {
     try {
       const d = await discover(true);
@@ -222,6 +261,10 @@ async function diag() {
       await withModels(textList, async model => { const r = await call(model, { contents: [{ role: 'user', parts: [{ text: 'Reply with the single word OK' }] }], generationConfig: { maxOutputTokens: 16 } }, 15000); used = model; return r; });
       out.textModel = used; out.text = { ok: true };
     } catch (e) { out.text = { ok: false, status: e.status || 0, detail: e.message, hint: hint(e) }; }
+  }
+  if (oaOn()) {
+    try { await oaiText(cfgOa(), 'Reply with the single word OK', [{ r: 'u', t: 'Reply with the single word OK' }], 16, 0); out.oa.ok = true; }
+    catch (e) { out.oa.ok = false; out.oa.status = e.status || 0; out.oa.detail = e.message; out.oa.hint = hint(e); }
   }
   if (hfOn()) {
     try { await hfText('Reply with the single word OK', [{ r: 'u', t: 'Reply with the single word OK' }], 16, 0); out.hf.ok = true; }

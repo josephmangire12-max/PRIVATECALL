@@ -4,6 +4,7 @@ const admin = require('firebase-admin');
 const { Readable } = require('stream');
 const linkcheck = require('./linkcheck');
 const ai = require('./ai');
+const { makePush, kindText } = require('./push');
 
 // Usiache server ianguke kwa hitilafu zisizotarajiwa (mfano mteja kukata muunganisho)
 process.on('unhandledRejection', e => console.error('unhandledRejection:', e && e.message));
@@ -17,6 +18,8 @@ try {
   console.warn('FIREBASE_SERVICE_ACCOUNT haijawekwa au si sahihi: push imezimwa.');
   admin.initializeApp({ projectId: 'project-93be748e-5db2-4856-ac5' }); // inatosha kuthibitisha token za watumiaji
 }
+
+const push = makePush(admin);
 
 // ---- Hifadhi (hifadhi ya faili) ----
 const HF = (process.env.HIFADHI_BASE_URL || 'https://safi-space-manager.lovable.app').replace(/\/$/, '');
@@ -51,49 +54,45 @@ app.post('/api/notify', async (req, res) => {
     const me = await admin.auth().verifyIdToken(idToken);
     const { type, to, cid, callId, fromName, text, video, gid } = req.body || {};
     const db = admin.firestore();
-    let targets = [], gname = '';
+    const name = String(fromName || 'Mtu').slice(0, 40);
+    let targets = [], title = name, open = '', tag = '', ttl = 3600;
     if (type === 'message') {
       const ids = String(cid || '').split('_');
       if (!ids.includes(me.uid) || !ids.includes(to) || to === me.uid) return res.sendStatus(403);
-      targets = [to];
+      targets = [to]; open = 'chat:' + me.uid; tag = 'c:' + me.uid;
     } else if (type === 'call') {
       const d = await db.collection('calls').doc(String(callId || 'x')).get();
       const members = d.exists ? d.data().members : [];
       if (!members.includes(me.uid)) return res.sendStatus(403);
       targets = members.filter(u => u !== me.uid);
+      title = name + ' anapiga ' + (video ? 'video' : 'sauti'); open = 'call:' + callId; tag = 'call:' + callId; ttl = 60;
     } else if (type === 'group') {
       const d = await db.collection('groups').doc(String(gid || 'x')).get();
       const gd = d.exists ? d.data() : null;
       if (!gd || !(gd.members || []).includes(me.uid)) return res.sendStatus(403);
-      gname = String(gd.name || 'Kundi').slice(0, 40);
-      targets = (gd.members || []).filter(u => u !== me.uid);
+      title = String(gd.name || 'Kundi').slice(0, 40);
+      if (gd.cid) { try { const c = await db.collection('communities').doc(String(gd.cid)).get(); if (c.exists) title += ' \u2022 ' + String(c.data().name || '').slice(0, 30); } catch (e) {} }
+      targets = (gd.members || []).filter(u => u !== me.uid); open = 'group:' + gid; tag = 'g:' + gid;
     } else return res.sendStatus(400);
-
-    const name = String(fromName || 'Mtu').slice(0, 40);
-    const title = type === 'call' ? name + ' anapiga ' + (video ? 'video' : 'sauti') : type === 'group' ? gname : name;
-    const body = type === 'call' ? 'Fungua Unganisha kujibu' : (type === 'group' ? name + ': ' : '') + String(text || 'Ujumbe mpya').slice(0, 120);
-
-    for (const u of targets) {
-      const ud = (await db.collection('users').doc(u).get()).data() || {};
-      if ((ud.muted || []).includes(me.uid) || (ud.blocked || []).includes(me.uid) || (type === 'group' && (ud.muted || []).includes('g:' + gid))) continue;
-      const snap = await db.collection('users').doc(u).collection('tokens').get();
-      const tokens = snap.docs.map(d => d.id);
-      if (!tokens.length) continue;
-      const r = await admin.messaging().sendEachForMulticast({
-        tokens,
-        notification: { title, body },
-        webpush: { headers: { Urgency: 'high', TTL: type === 'call' ? '60' : '3600' }, fcmOptions: { link: '/' } }
-      });
-      r.responses.forEach((x, i) => {
-        const code = (x.error && x.error.code) || '';
-        if (!x.success && /not-registered|invalid-argument|invalid-registration/.test(code)) snap.docs[i].ref.delete();
-      });
-    }
+    const body = type === 'call' ? 'Fungua SwiftChat kujibu' : (type === 'group' ? name + ': ' : '') + (kindText(text) || 'Ujumbe mpya');
+    await push.pushMany(db, targets, { type, title, body, open, tag, ttl }, { from: me.uid, gid: type === 'group' ? gid : undefined });
     res.json({ ok: true });
   } catch (e) {
     console.error(e);
     res.sendStatus(500);
   }
+});
+
+// Jaribu arifa: inatuma ujumbe wa majaribio kwa vifaa vyote vya mtumiaji (kivinjari na APK) na kurudisha matokeo
+const hitsT = new Map();
+app.post('/api/push/test', async (req, res) => {
+  if (!pushReady) return res.status(503).json({ error: 'push disabled' });
+  try {
+    const me = await admin.auth().verifyIdToken((req.headers.authorization || '').replace('Bearer ', ''));
+    const n = Date.now(), a = (hitsT.get(me.uid) || []).filter(x => n - x < 600e3); a.push(n); hitsT.set(me.uid, a);
+    if (a.length > 10) return res.sendStatus(429);
+    res.json(await push.sendPush(admin.firestore(), me.uid, { type: 'test', title: 'SwiftChat', body: 'Arifa ya majaribio imefika \u2713', open: '', tag: 'test', ttl: 120 }));
+  } catch (e) { console.error(e); res.sendStatus(500); }
 });
 
 app.post('/api/upload/prepare', async (req, res) => {
@@ -169,7 +168,7 @@ app.get('/api/ai/status', async (req, res) => {
 app.post('/api/ai/chat', async (req, res) => {
   try {
     const uid = await authed(req, res); if (!uid) return;
-    if (!ai.available()) return res.status(503).json({ error: 'AI haijawekwa kwenye server (GEMINI_API_KEY au HIFADHI_AI_URL).' });
+    if (!ai.available()) return res.status(503).json({ error: 'AI haijawekwa kwenye server (OPENAI_API_KEY, LOVABLE_API_KEY au GEMINI_API_KEY).' });
     if (pushReady) {
       const ud = (await admin.firestore().collection('users').doc(uid).get()).data() || {};
       if (!(ud.me && ud.me.phone)) return res.status(403).json({ error: 'Unganisha namba yako ya simu kwanza.' });
@@ -192,7 +191,7 @@ app.post('/api/ai/chat', async (req, res) => {
 app.post('/api/ai/sticker', async (req, res) => {
   try {
     const uid = await authed(req, res); if (!uid) return;
-    if (!ai.available()) return res.status(503).json({ error: 'AI haijawekwa kwenye server (GEMINI_API_KEY au HIFADHI_AI_URL).' });
+    if (!ai.available()) return res.status(503).json({ error: 'AI haijawekwa kwenye server (OPENAI_API_KEY, LOVABLE_API_KEY au GEMINI_API_KEY).' });
     const prompt = String((req.body || {}).prompt || '').trim();
     if (prompt.length < 2) return res.status(400).json({ error: 'Eleza sticker unayotaka.' });
     const q = await quota(uid, 'stk', LIM_STK, 1);
@@ -250,7 +249,7 @@ app.get('/api/turn', async (req, res) => {
 app.post('/api/ai/translate', async (req, res) => {
   try {
     const uid = await authed(req, res); if (!uid) return;
-    if (!ai.available()) return res.status(503).json({ error: 'Tafsiri haijawekwa kwenye server (GEMINI_API_KEY au HIFADHI_AI_URL).' });
+    if (!ai.available()) return res.status(503).json({ error: 'Tafsiri haijawekwa kwenye server (OPENAI_API_KEY, LOVABLE_API_KEY au GEMINI_API_KEY).' });
     const text = String((req.body || {}).text || '').trim().slice(0, 2000), to = String((req.body || {}).to || '');
     if (!text) return res.status(400).json({ error: 'Hakuna maandishi ya kutafsiri.' });
     const q = await quota(uid, 'tr', LIM_TR, 1);
@@ -345,17 +344,8 @@ app.get('/api/media/:id', async (req, res) => {
 // ---- Ujumbe uliopangwa: unatumwa hata app ikiwa imefungwa (inahitaji FIREBASE_SERVICE_ACCOUNT) ----
 async function pushUsers(uids, title, body, meta) {
   if (!pushReady) return;
-  const db = admin.firestore();
-  for (const u of uids) {
-    try {
-      const ud = (await db.collection('users').doc(u).get()).data() || {};
-      if ((ud.muted || []).includes(meta.from) || (ud.blocked || []).includes(meta.from) || (meta.gid && (ud.muted || []).includes('g:' + meta.gid))) continue;
-      const snap = await db.collection('users').doc(u).collection('tokens').get(), tokens = snap.docs.map(d => d.id);
-      if (!tokens.length) continue;
-      const r = await admin.messaging().sendEachForMulticast({ tokens, notification: { title, body }, webpush: { headers: { Urgency: 'high', TTL: '3600' }, fcmOptions: { link: '/' } } });
-      r.responses.forEach((x, i) => { const code = (x.error && x.error.code) || ''; if (!x.success && /not-registered|invalid-argument|invalid-registration/.test(code)) snap.docs[i].ref.delete(); });
-    } catch (e) { console.error('push', e.message); }
-  }
+  const g = !!meta.gid;
+  await push.pushMany(admin.firestore(), uids, { type: g ? 'group' : 'message', title, body, open: g ? 'group:' + meta.gid : 'chat:' + meta.from, tag: g ? 'g:' + meta.gid : 'c:' + meta.from, ttl: 3600 }, meta);
 }
 const sanitizeMsg = m => {
   m = m || {}; const o = {};
@@ -415,13 +405,17 @@ app.get('/', async (req, res, next) => {
     if (inv && pushReady) {
       try { const d = await admin.firestore().collection('codes').doc(inv).get(); if (d.exists) { title = String(d.data().name || 'Rafiki').slice(0, 40) + ' amekualika kwenye SwiftChat'; desc = 'Jiunge na uanze kuchati. Code: ' + inv; } } catch (e) {}
     }
+    const cm = String(req.query.comm || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40), ct = String(req.query.t || '');
+    if (cm && ct && pushReady) {
+      try { const d = (await admin.firestore().collection('communities').doc(cm).get()).data(); if (d && d.invOn && d.inv === ct) { title = String(d.name || 'Community').slice(0, 40) + ' - mwaliko wa community'; desc = 'Jiunge na community ya SwiftChat.'; } } catch (e) {}
+    }
     const tags = '<meta property="og:type" content="website"><meta property="og:title" content="' + escH(title) + '"><meta property="og:description" content="' + escH(desc) + '"><meta property="og:image" content="' + escH(origin) + '/icon-512.png"><meta property="og:url" content="' + escH(origin + req.originalUrl) + '"><meta name="twitter:card" content="summary">';
     res.set('Cache-Control', 'no-cache').type('html').send(INDEX_HTML.replace('</head>', tags + '</head>'));
   } catch (e) { next(); }
 });
 
 app.use(express.static(path.join(__dirname, 'public')));
-app.get('/health', (req, res) => res.json({ ok: true, push: pushReady, storage: !!HK, sched: pushReady, ai: ai.available() }));
+app.get('/health', (req, res) => res.json({ ok: true, push: pushReady, pushv: 2, storage: !!HK, sched: pushReady, ai: ai.available() }));
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 const port = process.env.PORT || 3000;
 app.listen(port, '0.0.0.0', () => console.log('Unganisha inaendesha port ' + port));
