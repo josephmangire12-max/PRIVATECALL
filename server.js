@@ -120,7 +120,7 @@ async function authed(req, res) {
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '64kb' }));
+app.use(express.json({ limit: '64kb', verify: (req, res, buf) => { req.raw = buf; } }));
 app.use((req, res, next) => {
   res.set('Permissions-Policy', 'camera=(self), microphone=(self)');
   next();
@@ -171,6 +171,192 @@ app.post('/api/push/test', async (req, res) => {
     const n = Date.now(), a = (hitsT.get(me.uid) || []).filter(x => n - x < 600e3); a.push(n); hitsT.set(me.uid, a);
     if (a.length > 10) return res.sendStatus(429);
     res.json(await push.sendPush(admin.firestore(), me.uid, { type: 'test', title: 'SwiftChat', body: 'Arifa ya majaribio imefika \u2713', open: '', tag: 'test', ttl: 120 }));
+  } catch (e) { console.error(e); res.sendStatus(500); }
+});
+
+// =====================================================================
+// v21: config ya umma, video za nje (Hifadhi), salio (wallet) na live ya channel, AdMob config
+// =====================================================================
+const crypto = require('crypto');
+const numEnv = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
+const LIVE_CENTS = Math.max(0, Math.round(numEnv(process.env.LIVE_PRICE_CENTS, 50)));       // 50 = USD 0.50
+const LIVE_MAX_MIN = Math.max(5, Math.min(240, Math.round(numEnv(process.env.LIVE_MAX_MIN, 60))));
+const LK_URL = process.env.LIVEKIT_URL || '', LK_KEY = process.env.LIVEKIT_API_KEY || '', LK_SECRET = process.env.LIVEKIT_API_SECRET || '';
+const liveOn = () => !!(LK_URL && LK_KEY && LK_SECRET && pushReady);
+const fdb = () => admin.firestore();
+const b64u = b => Buffer.from(b).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+// LiveKit access token (JWT HS256): https://docs.livekit.io/home/get-started/authentication/
+function lkToken(identity, name, room, canPublish, ttlSec) {
+  const now = Math.floor(Date.now() / 1000);
+  const head = b64u(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const body = b64u(JSON.stringify({ iss: LK_KEY, sub: identity, name: String(name || '').slice(0, 40), nbf: now - 5, iat: now, exp: now + Math.max(60, Math.round(ttlSec)), video: { room, roomJoin: true, canPublish: !!canPublish, canSubscribe: true, canPublishData: !!canPublish } }));
+  return head + '.' + body + '.' + b64u(crypto.createHmac('sha256', LK_SECRET).update(head + '.' + body).digest());
+}
+const safeEq = (a, b) => { a = Buffer.from(String(a)); b = Buffer.from(String(b)); return a.length === b.length && crypto.timingSafeEqual(a, b); };
+
+app.get('/api/config', (req, res) => {
+  res.set('Cache-Control', 'public, max-age=60');
+  res.json({
+    adEvery: Math.max(1, Math.round(numEnv(process.env.VIDEO_AD_EVERY, 1))),      // tangazo kila video N (1 = kila video)
+    live: liveOn(), livePrice: LIVE_CENTS / 100, liveMaxMin: LIVE_MAX_MIN,
+    topup: String(process.env.TOPUP_INFO || '').slice(0, 400)
+  });
+});
+
+// ---- Video za nje kutoka Hifadhi (/api/public/v1/videos?scope=public) ----
+const extCache = new Map();
+const pickF = (o, ks) => { for (const k of ks) if (o && o[k] != null && o[k] !== '') return o[k]; return undefined; };
+const httpsOnly = u => (typeof u === 'string' && /^https:\/\//i.test(u) ? u.slice(0, 1500) : '');
+function normVideo(x) {
+  if (!x || typeof x !== 'object') return null;
+  const u = httpsOnly(pickF(x, ['url', 'video_url', 'signed_url', 'stream_url', 'playback_url', 'media_url', 'src']));
+  if (!u) return null;
+  const mt = String(pickF(x, ['mime_type', 'mime', 'content_type']) || '');
+  if (mt && !/^video\//i.test(mt)) return null;
+  return {
+    id: String(pickF(x, ['id', 'uuid', 'file_id']) || u).slice(0, 80), u,
+    poster: httpsOnly(pickF(x, ['thumbnail_url', 'thumbnail', 'poster_url', 'poster', 'preview_url'])),
+    title: String(pickF(x, ['title', 'name', 'file_name', 'filename']) || 'Video').replace(/\.(mp4|webm|mov)$/i, '').slice(0, 120),
+    who: String(pickF(x, ['owner_name', 'author', 'channel', 'uploader']) || 'Hifadhi').slice(0, 40),
+    ts: Date.parse(pickF(x, ['created_at', 'createdAt', 'published_at']) || '') || 0,
+    dur: Number(pickF(x, ['duration', 'duration_seconds'])) || 0
+  };
+}
+const listOf = d => Array.isArray(d) ? d : ((d && (d.videos || d.files || d.items || d.data || d.results)) || []);
+async function extFetch(offset, limit) {
+  const key = offset + ':' + limit, c = extCache.get(key);
+  if (c && Date.now() - c.t < 120e3) return c.v;
+  const url = HF + '/api/public/v1/videos?scope=public&limit=' + limit + '&offset=' + offset;
+  const get = async h => { const ac = new AbortController(), tm = setTimeout(() => ac.abort(), 12000); try { return await fetch(url, { headers: Object.assign({ Accept: 'application/json' }, h), signal: ac.signal }); } finally { clearTimeout(tm); } };
+  let r = await get({});
+  if ((r.status === 401 || r.status === 403) && HK) r = await get({ 'x-api-key': HK });
+  const d = await r.json().catch(() => null);
+  if (!r.ok) { const e = new Error('Hifadhi ' + r.status); e.status = r.status; throw e; }
+  const arr = listOf(d), items = arr.map(normVideo).filter(Boolean);
+  let next = pickF(d && !Array.isArray(d) ? d : {}, ['next_offset', 'nextOffset']);
+  if (next == null) next = arr.length >= limit ? offset + arr.length : null;
+  const v = { items, next: next == null ? null : Number(next), count: arr.length, keys: d && typeof d === 'object' && !Array.isArray(d) ? Object.keys(d).slice(0, 12) : ['(array)'], sample: arr[0] && typeof arr[0] === 'object' ? Object.keys(arr[0]).slice(0, 24) : [] };
+  extCache.set(key, { t: Date.now(), v });
+  if (extCache.size > 60) extCache.delete(extCache.keys().next().value);
+  return v;
+}
+app.get('/api/feed/external', async (req, res) => {
+  const uid = await authed(req, res); if (!uid) return;
+  try {
+    const limit = Math.max(1, Math.min(20, parseInt(req.query.limit, 10) || 10)), offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+    const v = await extFetch(offset, limit);
+    res.json({ items: v.items, next: v.next });
+  } catch (e) { console.error('ext feed', e.message); res.status(502).json({ error: 'Video za Hifadhi hazipatikani kwa sasa', items: [], next: null }); }
+});
+// Inaonyesha muundo halisi wa jibu la Hifadhi (kusaidia kurekebisha kisomaji)
+app.get('/api/feed/external/diag', async (req, res) => {
+  const uid = await authed(req, res); if (!uid) return;
+  try { const v = await extFetch(0, 5); res.json({ ok: true, count: v.count, usable: v.items.length, keys: v.keys, itemKeys: v.sample, first: v.items[0] || null }); }
+  catch (e) { res.json({ ok: false, status: e.status || 0, error: e.message }); }
+});
+
+// ---- Salio (wallet) la Live: senti za USD; linaandikwa na server pekee ----
+async function creditWallet(uid, cents, ref, note) {
+  const db = fdb(), pref = db.collection('payments').doc(String(ref).slice(0, 120)), wref = db.collection('wallets').doc(uid), tref = wref.collection('tx').doc();
+  return db.runTransaction(async t => {
+    const p = await t.get(pref); if (p.exists) return { dup: true };
+    const w = await t.get(wref), bal = (w.exists && w.data().bal) || 0;
+    t.set(pref, { uid, cents, note: String(note || '').slice(0, 120), ts: Date.now() });
+    t.set(wref, { bal: bal + cents, upd: Date.now() }, { merge: true });
+    t.set(tref, { k: 'topup', cents, ref: String(ref).slice(0, 120), ts: Date.now() });
+    return { dup: false, bal: bal + cents };
+  });
+}
+app.get('/api/wallet', async (req, res) => {
+  const uid = await authed(req, res); if (!uid) return;
+  if (!pushReady) return res.status(503).json({ error: 'server haijaunganishwa na Firebase' });
+  try { const w = await fdb().collection('wallets').doc(uid).get(); res.json({ bal: (w.exists && w.data().bal) || 0, price: LIVE_CENTS, topup: String(process.env.TOPUP_INFO || '').slice(0, 400) }); }
+  catch (e) { console.error(e); res.sendStatus(500); }
+});
+const adminOk = req => { const A = process.env.ADMIN_KEY || ''; return A.length >= 16 && safeEq(req.headers['x-admin-key'] || '', A); };
+// curl -X POST .../api/admin/credit -H "x-admin-key: $ADMIN_KEY" -H "Content-Type: application/json" -d '{"code":"CG48T","usd":5,"ref":"MPESA-XYZ"}'
+app.post('/api/admin/credit', async (req, res) => {
+  if (!pushReady) return res.status(503).json({ error: 'server haijaunganishwa na Firebase' });
+  if (!adminOk(req)) return res.sendStatus(403);
+  try {
+    const b = req.body || {}; let uid = String(b.uid || '');
+    if (!uid && b.code) { const c = await fdb().collection('codes').doc(String(b.code).toUpperCase()).get(); uid = c.exists ? c.data().uid : ''; }
+    const cents = b.cents != null ? Math.round(Number(b.cents)) : Math.round(Number(b.usd) * 100);
+    if (!uid || !Number.isFinite(cents) || cents <= 0 || cents > 100000 || !b.ref) return res.status(400).json({ error: 'uid/code, cents/usd (1..1000 USD) na ref vinahitajika' });
+    res.json(await creditWallet(uid, cents, b.ref, b.note || 'admin'));
+  } catch (e) { console.error(e); res.sendStatus(500); }
+});
+// Webhook ya malipo (mtoa huduma yeyote): body {ref, uid, cents|usd, status}; sahihi: header x-signature = HMAC-SHA256(hex) ya body ghafi kwa PAY_WEBHOOK_SECRET
+app.post('/api/pay/webhook', async (req, res) => {
+  const S = process.env.PAY_WEBHOOK_SECRET || '';
+  if (!pushReady || S.length < 16) return res.sendStatus(503);
+  const sig = crypto.createHmac('sha256', S).update(req.raw || Buffer.alloc(0)).digest('hex');
+  if (!safeEq(req.headers['x-signature'] || '', sig)) return res.sendStatus(403);
+  try {
+    const b = req.body || {};
+    if (!/^(paid|success|succeeded|completed)$/i.test(String(b.status || ''))) return res.json({ ok: true, ignored: true });
+    const cents = b.cents != null ? Math.round(Number(b.cents)) : Math.round(Number(b.usd) * 100);
+    if (!b.uid || !b.ref || !Number.isFinite(cents) || cents <= 0 || cents > 100000) return res.sendStatus(400);
+    res.json(await creditWallet(String(b.uid), cents, 'pay-' + b.ref, 'webhook'));
+  } catch (e) { console.error(e); res.sendStatus(500); }
+});
+
+// ---- Live ya channel: mmiliki analipa senti LIVE_CENTS kwa kila live; watazamaji bure ----
+const liveStale = l => Date.now() - (l.ts || 0) > (LIVE_MAX_MIN + 2) * 60e3;
+app.post('/api/live/start', async (req, res) => {
+  const uid = await authed(req, res); if (!uid) return;
+  if (!liveOn()) return res.status(503).json({ error: 'Live haijawekwa kwenye server (LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET).' });
+  if (limited(uid)) return res.sendStatus(429);
+  try {
+    const { chid, title, name } = req.body || {};
+    const cd = await fdb().collection('channels').doc(String(chid || 'x')).get();
+    if (!cd.exists || cd.data().owner !== uid) return res.sendStatus(403);
+    const lives = fdb().collection('channels').doc(cd.id).collection('lives');
+    const act = await lives.where('status', '==', 'live').limit(1).get();
+    const ex = act.docs && act.docs[0];
+    if (ex && !liveStale(ex.data())) {
+      const l = ex.data();
+      if (l.host !== uid) return res.status(409).json({ error: 'Live nyingine inaendelea kwenye channel hii.' });
+      const left = Math.max(120, LIVE_MAX_MIN * 60 - Math.round((Date.now() - l.ts) / 1000));
+      return res.json({ lid: ex.id, rejoin: true, url: LK_URL, token: lkToken(uid, name || l.hostName, l.room, true, left), room: l.room, maxMin: LIVE_MAX_MIN, title: l.title, cents: 0 });
+    }
+    if (ex) await ex.ref.update({ status: 'ended', ended: Date.now() });
+    const lref = lives.doc(), wref = fdb().collection('wallets').doc(uid), tref = wref.collection('tx').doc(), now = Date.now();
+    const l = { host: uid, hostName: String(name || cd.data().ownerName || 'Mwenyeji').slice(0, 40), title: String(title || cd.data().name || 'Live').slice(0, 80), status: 'live', ts: now, room: 'ch_' + cd.id + '_' + lref.id, ch: cd.id, maxMin: LIVE_MAX_MIN };
+    try {
+      await fdb().runTransaction(async t => {
+        const w = await t.get(wref), bal = (w.exists && w.data().bal) || 0;
+        if (bal < LIVE_CENTS) { const e = new Error('low'); e.low = true; e.bal = bal; throw e; }
+        if (LIVE_CENTS) { t.set(wref, { bal: bal - LIVE_CENTS, upd: now }, { merge: true }); t.set(tref, { k: 'live', cents: -LIVE_CENTS, ts: now, ch: cd.id, live: lref.id }); }
+        t.set(lref, l);
+      });
+    } catch (e) { if (e.low) return res.status(402).json({ error: 'Salio halitoshi', bal: e.bal || 0, price: LIVE_CENTS, topup: String(process.env.TOPUP_INFO || '').slice(0, 400) }); throw e; }
+    res.json({ lid: lref.id, url: LK_URL, token: lkToken(uid, l.hostName, l.room, true, LIVE_MAX_MIN * 60), room: l.room, maxMin: LIVE_MAX_MIN, title: l.title, cents: LIVE_CENTS });
+  } catch (e) { console.error(e); res.sendStatus(500); }
+});
+app.post('/api/live/join', async (req, res) => {
+  const uid = await authed(req, res); if (!uid) return;
+  if (!liveOn()) return res.status(503).json({ error: 'Live haijawekwa kwenye server.' });
+  try {
+    const { chid, lid, name } = req.body || {};
+    const ld = await fdb().collection('channels').doc(String(chid || 'x')).collection('lives').doc(String(lid || 'x')).get();
+    if (!ld.exists) return res.sendStatus(404);
+    const l = ld.data();
+    if (l.status !== 'live' || liveStale(l)) { if (l.status === 'live') await ld.ref.update({ status: 'ended', ended: Date.now() }); return res.status(410).json({ error: 'Live imeisha.' }); }
+    const left = Math.max(120, LIVE_MAX_MIN * 60 - Math.round((Date.now() - l.ts) / 1000));
+    res.json({ url: LK_URL, token: lkToken(uid, name || 'Mtazamaji', l.room, false, left), room: l.room, title: l.title, hostName: l.hostName, host: l.host });
+  } catch (e) { console.error(e); res.sendStatus(500); }
+});
+app.post('/api/live/end', async (req, res) => {
+  const uid = await authed(req, res); if (!uid) return;
+  if (!pushReady) return res.sendStatus(503);
+  try {
+    const { chid, lid } = req.body || {};
+    const cd = await fdb().collection('channels').doc(String(chid || 'x')).get();
+    const ref = fdb().collection('channels').doc(String(chid || 'x')).collection('lives').doc(String(lid || 'x')), ld = await ref.get();
+    if (!ld.exists || !cd.exists || (ld.data().host !== uid && cd.data().owner !== uid)) return res.sendStatus(403);
+    await ref.update({ status: 'ended', ended: Date.now() });
+    res.json({ ok: true });
   } catch (e) { console.error(e); res.sendStatus(500); }
 });
 
@@ -487,6 +673,10 @@ app.get('/', async (req, res, next) => {
     const cm = String(req.query.comm || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40), ct = String(req.query.t || '');
     if (cm && ct && pushReady) {
       try { const d = (await admin.firestore().collection('communities').doc(cm).get()).data(); if (d && d.invOn && d.inv === ct) { title = String(d.name || 'Community').slice(0, 40) + ' - mwaliko wa community'; desc = 'Jiunge na community ya SwiftChat.'; } } catch (e) {}
+    }
+    const chq = String(req.query.ch || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+    if (chq && pushReady) {
+      try { const d = (await admin.firestore().collection('channels').doc(chq).get()).data(); if (d) { title = String(d.name || 'Channel').slice(0, 40) + ' - channel ya SwiftChat'; desc = String(d.desc || 'Fuata channel hii kwenye SwiftChat.').slice(0, 140); } } catch (e) {}
     }
     const tags = '<meta property="og:type" content="website"><meta property="og:title" content="' + escH(title) + '"><meta property="og:description" content="' + escH(desc) + '"><meta property="og:image" content="' + escH(origin) + '/icon-512.png"><meta property="og:url" content="' + escH(origin + req.originalUrl) + '"><meta name="twitter:card" content="summary">';
     res.set('Cache-Control', 'no-cache').type('html').send(INDEX_HTML.replace('</head>', tags + '</head>'));
